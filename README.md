@@ -132,6 +132,15 @@ are standing data, not a confirmed live itinerary. Map labels can be omitted
 when aircraft are close together. This is not a safety-critical application.
 Aircraft type names and icon categories use a bundled database snapshot;
 unknown codes remain visible as codes.
+
+A fast aircraft can cross a small search area between refreshes and never
+appear on the dashboard. For example, an aircraft travelling at 900 km/h takes
+only two minutes to cross the full diameter of a 15 km radius, and less time if
+it passes away from the centre. The default 180-second refresh can therefore
+miss it entirely. Increasing the radius provides a larger detection area;
+shortening the interval can reduce the gap but consumes the API quota faster
+and remains subject to the configured minimum and provider limits.
+
 Map tiles are provided by the
 [FOSSGIS OpenStreetMap tile service](https://www.openstreetmap.de/karte/).
 Network access is required to fetch map tiles and live aircraft data.
