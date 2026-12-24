@@ -70,6 +70,17 @@ key the minimum is 120. Restart the dashboard after editing its configuration.
 ADS-B position queries are metered; see [refresh and rate limits](#refresh-and-rate-limits)
 for quota details.
 
+Between API requests, the display is redrawn approximately every 10 seconds
+when aircraft have a usable recent position, speed, and track. Positions are
+extrapolated along the last reported direction at the last reported ground
+speed, using the cached map; these redraws make no network requests. They are
+labelled **Positionen geschätzt**, while **Datenstand** remains the time of the
+last real position fetch. Extrapolation is capped at two minutes from the
+reported position's age, then stops and is marked **Positionen veraltet**.
+Aircraft without sufficient data remain at their last reported position.
+Actual flights can turn or change speed, so estimates may be inaccurate.
+Frequent e-ink updates may increase battery use and ghosting.
+
 ### Overnight pause
 
 `pause_start` and `pause_end` default to 23:00 and 07:00 in the device's local
@@ -132,6 +143,13 @@ are standing data, not a confirmed live itinerary. Map labels can be omitted
 when aircraft are close together. This is not a safety-critical application.
 Aircraft type names and icon categories use a bundled database snapshot;
 unknown codes remain visible as codes.
+When no route is available, the nearest-aircraft panel shows the service role
+for recognized helicopters, or “Keine Daten” for the route. Service labels
+are assigned only to helicopters with recognized callsign prefixes: PPH/PHH
+for police, CHX/DRF/ADAC for rescue, and GAF for military. These labels depend
+on ADS-B callsign data and are not independently verified; other aircraft are
+not classified from their model alone.
+No historical flight trail is fetched or displayed.
 
 A fast aircraft can cross a small search area between refreshes and never
 appear on the dashboard. For example, an aircraft travelling at 900 km/h takes

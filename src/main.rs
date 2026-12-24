@@ -8,7 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const W: u32 = 758;
@@ -149,6 +149,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 struct Aircraft {
     lat: f64,
     lon: f64,
@@ -156,7 +157,8 @@ struct Aircraft {
     has_callsign: bool,
     altitude_m: Option<i64>,
     speed_kmh: Option<u32>,
-    track: f64,
+    track: Option<f64>,
+    position_age: Option<f64>,
     aircraft_type: String,
     distance_km: f64,
     from: String,
@@ -254,6 +256,34 @@ fn is_jet_airliner(code: &str) -> bool {
     })
 }
 
+fn callsign_matches_designator(callsign: &str, designator: &str) -> bool {
+    let callsign = callsign.trim().to_ascii_uppercase();
+    callsign.strip_prefix(designator).is_some_and(|suffix| {
+        suffix.is_empty() || suffix.starts_with(|ch: char| ch.is_ascii_digit())
+    })
+}
+
+fn helicopter_service(callsign: &str, aircraft_type: &str) -> Option<&'static str> {
+    if !is_helicopter(aircraft_type) {
+        return None;
+    }
+    if ["PPH", "PHH"]
+        .iter()
+        .any(|designator| callsign_matches_designator(callsign, designator))
+    {
+        Some("Polizei")
+    } else if ["CHX", "DRF", "ADAC"]
+        .iter()
+        .any(|designator| callsign_matches_designator(callsign, designator))
+    {
+        Some("Rettung")
+    } else if callsign_matches_designator(callsign, "GAF") {
+        Some("Militär")
+    } else {
+        None
+    }
+}
+
 // Keep the quota cooldown next to the configuration so it survives app
 // restarts and applies to both one-shot and automatic requests.
 const FALLBACK_COOLDOWN: u64 = 24 * 60 * 60;
@@ -347,7 +377,13 @@ fn check_rate_limit(
     Ok(response)
 }
 
-fn live_aircraft(config: &Config) -> Result<Vec<Aircraft>, String> {
+struct AircraftSnapshot {
+    planes: Vec<Aircraft>,
+    observed_at: Instant,
+    fetched: DateTime<Local>,
+}
+
+fn live_aircraft(config: &Config) -> Result<AircraftSnapshot, String> {
     ensure_not_rate_limited(&config.cooldown_path)?;
     let center = config.center();
     let url = format!(
@@ -373,6 +409,8 @@ fn live_aircraft(config: &Config) -> Result<Vec<Aircraft>, String> {
         .map_err(|e| format!("adsb.lol request failed (check key/quota): {e}"))?
         .json()
         .map_err(|e| format!("invalid adsb.lol response: {e}"))?;
+    let observed_at = Instant::now();
+    let fetched = Local::now();
 
     let aircraft = data["ac"]
         .as_array()
@@ -403,7 +441,12 @@ fn live_aircraft(config: &Config) -> Result<Vec<Aircraft>, String> {
                     .as_f64()
                     .filter(|v| *v >= 0.0)
                     .map(|knots| (knots * 1.852).round() as u32),
-                track: plane["track"].as_f64().unwrap_or(0.0),
+                track: plane["track"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..360.0).contains(v)),
+                position_age: plane["seen_pos"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0),
                 aircraft_type: plane["t"].as_str().unwrap_or("").to_string(),
                 distance_km: distance_km(center, (lat, lon)),
                 from: "Unbekannt".into(),
@@ -462,7 +505,11 @@ fn live_aircraft(config: &Config) -> Result<Vec<Aircraft>, String> {
             plane.to = to;
         }
     }
-    Ok(planes)
+    Ok(AircraftSnapshot {
+        planes,
+        observed_at,
+        fetched,
+    })
 }
 
 fn route_for(value: &serde_json::Value, callsign: &str) -> Option<(String, String)> {
@@ -795,6 +842,7 @@ fn fetch_basemap(ui: &mut Ui, center: (f64, f64), zoom: u32) -> Result<(), Strin
     let max_y = ((oy + mh as f64) / TILE as f64).floor() as i64;
     let client = Client::builder()
         .user_agent("PlaneWatch/0.1 (Kindle aircraft dashboard preview)")
+        .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
     let mut mosaic = RgbImage::from_pixel(
@@ -835,77 +883,146 @@ fn fetch_basemap(ui: &mut Ui, center: (f64, f64), zoom: u32) -> Result<(), Strin
     Ok(())
 }
 
-fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<(), String> {
+const MAX_ESTIMATE_SECONDS: f64 = 120.0;
+
+struct DashboardScene {
+    snapshot: AircraftSnapshot,
+    background: RgbImage,
+    center: (f64, f64),
+    zoom: u32,
+}
+
+fn estimated_position(plane: &Aircraft, elapsed: f64) -> Option<(f64, f64)> {
+    let (heading, speed, age) = (plane.track?, plane.speed_kmh?, plane.position_age?);
+    if speed == 0 || age > MAX_ESTIMATE_SECONDS {
+        return None;
+    }
+    let seconds = (age + elapsed.max(0.0)).min(MAX_ESTIMATE_SECONDS);
+    Some(radius_point(
+        (plane.lat, plane.lon),
+        speed as f64 * seconds / 3600.0,
+        heading.to_radians(),
+    ))
+}
+
+fn render(
+    path: &str,
+    config: Option<&Config>,
+    empty_preview: bool,
+    cache: &mut Option<DashboardScene>,
+    refresh: bool,
+) -> Result<(), String> {
     let center = if let Some(config) = config {
         config.center()
     } else {
         CENTER
     };
-    let planes = if let Some(config) = config {
-        live_aircraft(config)?
-    } else if empty_preview {
-        Vec::new()
-    } else {
-        vec![
-            Aircraft {
-                lat: 53.1267,
-                lon: 8.7463,
-                flight: "PW 172".into(),
-                has_callsign: true,
-                altitude_m: Some(900),
-                speed_kmh: Some(190),
-                track: 35.0,
-                aircraft_type: "C172".into(),
-                distance_km: distance_km(CENTER, (53.1267, 8.7463)),
-                from: "Bremen".into(),
-                to: "Hamburg".into(),
-            },
-            Aircraft {
-                lat: 53.0467,
-                lon: 8.8763,
-                flight: "PW 320".into(),
-                has_callsign: true,
-                altitude_m: Some(7800),
-                speed_kmh: Some(780),
-                track: 225.0,
-                aircraft_type: "A320".into(),
-                distance_km: distance_km(CENTER, (53.0467, 8.8763)),
-                from: "Frankfurt".into(),
-                to: "Bremen".into(),
-            },
-            Aircraft {
-                lat: 53.1487,
-                lon: 8.8323,
-                flight: "PW 747".into(),
-                has_callsign: true,
-                altitude_m: Some(9800),
-                speed_kmh: Some(900),
-                track: 150.0,
-                aircraft_type: "B748".into(),
-                distance_km: distance_km(CENTER, (53.1487, 8.8323)),
-                from: "London".into(),
-                to: "Bremen".into(),
-            },
-            Aircraft {
-                lat: 53.0087,
-                lon: 8.8003,
-                flight: "PW 145".into(),
-                has_callsign: true,
-                altitude_m: Some(300),
-                speed_kmh: Some(180),
-                track: 0.0,
-                aircraft_type: "H145".into(),
-                distance_km: distance_km(CENTER, (53.0087, 8.8003)),
-                from: "Bremen".into(),
-                to: "Bremen".into(),
-            },
-        ]
-    };
-    let fetched = Local::now();
-    let mut c = Ui::new();
     let radius_km = config.map(|c| c.query_radius_km).unwrap_or(15);
     let zoom = zoom_for_radius(center, radius_km as f64);
-    fetch_basemap(&mut c, center, zoom)?;
+    if refresh || cache.is_none() {
+        let snapshot = if let Some(config) = config {
+            live_aircraft(config)?
+        } else if empty_preview {
+            AircraftSnapshot {
+                planes: Vec::new(),
+                fetched: Local::now(),
+                observed_at: Instant::now(),
+            }
+        } else {
+            let planes = vec![
+                Aircraft {
+                    lat: 53.1267,
+                    lon: 8.7463,
+                    flight: "PW 172".into(),
+                    has_callsign: true,
+                    altitude_m: Some(900),
+                    speed_kmh: Some(190),
+                    track: Some(35.0),
+                    position_age: None,
+                    aircraft_type: "C172".into(),
+                    distance_km: distance_km(CENTER, (53.1267, 8.7463)),
+                    from: "Bremen".into(),
+                    to: "Hamburg".into(),
+                },
+                Aircraft {
+                    lat: 53.0467,
+                    lon: 8.8763,
+                    flight: "PW 320".into(),
+                    has_callsign: true,
+                    altitude_m: Some(7800),
+                    speed_kmh: Some(780),
+                    track: Some(225.0),
+                    position_age: None,
+                    aircraft_type: "A320".into(),
+                    distance_km: distance_km(CENTER, (53.0467, 8.8763)),
+                    from: "Frankfurt".into(),
+                    to: "Bremen".into(),
+                },
+                Aircraft {
+                    lat: 53.1487,
+                    lon: 8.8323,
+                    flight: "PW 747".into(),
+                    has_callsign: true,
+                    altitude_m: Some(9800),
+                    speed_kmh: Some(900),
+                    track: Some(150.0),
+                    position_age: None,
+                    aircraft_type: "B748".into(),
+                    distance_km: distance_km(CENTER, (53.1487, 8.8323)),
+                    from: "London".into(),
+                    to: "Bremen".into(),
+                },
+                Aircraft {
+                    lat: 53.0707,
+                    lon: 8.8053,
+                    flight: "PPH93".into(),
+                    has_callsign: true,
+                    altitude_m: Some(300),
+                    speed_kmh: Some(180),
+                    track: Some(0.0),
+                    position_age: None,
+                    aircraft_type: "H145".into(),
+                    distance_km: distance_km(CENTER, (53.0707, 8.8053)),
+                    from: "Unbekannt".into(),
+                    to: "Unbekannt".into(),
+                },
+            ];
+            AircraftSnapshot {
+                planes,
+                fetched: Local::now(),
+                observed_at: Instant::now(),
+            }
+        };
+        let background = match cache.as_ref() {
+            Some(scene) if scene.center == center && scene.zoom == zoom => scene.background.clone(),
+            _ => {
+                let mut canvas = Ui::new();
+                fetch_basemap(&mut canvas, center, zoom)?;
+                canvas.image
+            }
+        };
+        *cache = Some(DashboardScene {
+            snapshot,
+            background,
+            center,
+            zoom,
+        });
+    }
+    let scene = cache.as_ref().expect("scene initialized");
+    let elapsed = scene.snapshot.observed_at.elapsed().as_secs_f64();
+    let mut planes = scene.snapshot.planes.clone();
+    if config.is_some() {
+        for plane in &mut planes {
+            if let Some((lat, lon)) = estimated_position(plane, elapsed) {
+                plane.lat = lat;
+                plane.lon = lon;
+                plane.distance_km = distance_km(center, (lat, lon));
+            }
+        }
+    }
+    let fetched = scene.snapshot.fetched;
+    let mut c = Ui::new();
+    c.image = scene.background.clone();
     c.text("Flugradar", 33, 47, 33.0, INK, true);
     c.airplane(548, 65, 40, 0.0, "jet", false);
     c.text(
@@ -944,7 +1061,14 @@ fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<()
             continue;
         }
         if is_helicopter(&plane.aircraft_type) {
-            c.airplane(p.0, p.1, 30, plane.track as f32, "helicopter", true);
+            c.airplane(
+                p.0,
+                p.1,
+                30,
+                plane.track.unwrap_or(0.0) as f32,
+                "helicopter",
+                true,
+            );
         } else {
             let size = if aircraft_type_record(&plane.aircraft_type)
                 .is_some_and(|(_, _, wake)| matches!(wake.as_str(), "H" | "J"))
@@ -960,7 +1084,14 @@ fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<()
             } else {
                 "plane"
             };
-            c.airplane(p.0, p.1, size, plane.track as f32, kind, true);
+            c.airplane(
+                p.0,
+                p.1,
+                size,
+                plane.track.unwrap_or(0.0) as f32,
+                kind,
+                true,
+            );
         }
     }
     c.airplane(home.0, home.1 - 15, 30, 0.0, "location", true);
@@ -972,6 +1103,27 @@ fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<()
         let p = map_xy(plane.lat, plane.lon);
         if p.0 >= MAP.0 && p.0 < MAP.2 && p.1 >= MAP.1 && p.1 < MAP.3 {
             c.flight_label(p.0, p.1, &plane.flight, &mut occupied);
+        }
+    }
+    if config.is_some() && !planes.is_empty() {
+        let moving = scene
+            .snapshot
+            .planes
+            .iter()
+            .any(|p| estimated_position(p, 0.0).is_some());
+        let still_moving = scene.snapshot.planes.iter().any(|p| {
+            estimated_position(p, 0.0).is_some()
+                && p.position_age.unwrap_or(MAX_ESTIMATE_SECONDS) + elapsed < MAX_ESTIMATE_SECONDS
+        });
+        let label = if elapsed >= MAX_ESTIMATE_SECONDS || (moving && !still_moving) {
+            Some("Positionen veraltet")
+        } else if moving {
+            Some("Positionen geschätzt")
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            c.text(label, 33, 495, 12.0, Rgb([70, 70, 70]), false);
         }
     }
     c.rect(33, 507, 533, 1, Rgb([150, 150, 150]));
@@ -1001,12 +1153,23 @@ fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<()
         c.right(&format!("Höhe: {altitude}"), 566, 570, 19.0, INK);
         c.right(&format!("Geschwindigkeit: {speed}"), 566, 595, 19.0, INK);
         c.rect(33, 607, 533, 1, Rgb([150, 150, 150]));
-        c.text("VON", 33, 640, 18.0, Rgb([70, 70, 70]), false);
-        let (from, from_size) = c.fit_label(&plane.from, 245.0, 35.0, 21.0);
-        let (to, to_size) = c.fit_label(&plane.to, 245.0, 35.0, 21.0);
-        c.text(&from, 33, 681, from_size, INK, true);
-        c.right("NACH", 566, 640, 18.0, Rgb([70, 70, 70]));
-        c.right_bold(&to, 566, 681, to_size, INK);
+        let route_available = plane.from != "Unbekannt" && plane.to != "Unbekannt";
+        if route_available {
+            c.text("VON", 33, 640, 18.0, Rgb([70, 70, 70]), false);
+            let (from, from_size) = c.fit_label(&plane.from, 245.0, 35.0, 21.0);
+            let (to, to_size) = c.fit_label(&plane.to, 245.0, 35.0, 21.0);
+            c.text(&from, 33, 681, from_size, INK, true);
+            c.right("NACH", 566, 640, 18.0, Rgb([70, 70, 70]));
+            c.right_bold(&to, 566, 681, to_size, INK);
+        } else {
+            let (label, value) = match helicopter_service(&plane.flight, &plane.aircraft_type) {
+                Some(service) => ("EINSATZ", service),
+                None => ("ROUTE", "Keine Daten"),
+            };
+            let (value, value_size) = c.fit_label(value, 533.0, 35.0, 21.0);
+            c.text(label, 33, 640, 18.0, Rgb([70, 70, 70]), false);
+            c.text(&value, 33, 681, value_size, INK, true);
+        }
     } else {
         c.text("Keine Flugzeuge in der Nähe", 33, 550, 21.0, INK, false);
     }
@@ -1060,6 +1223,19 @@ fn render(path: &str, config: Option<&Config>, empty_preview: bool) -> Result<()
     Ok(())
 }
 
+fn display_dashboard(path: &str) {
+    let mut command = std::process::Command::new("/mnt/us/libkh/bin/fbink");
+    command.args(["-q", "-c"]);
+    if Path::new("/mnt/us/extensions/PlaneWatch/kindle4").exists() {
+        command.args(["-g", "w=-2,h=-2,halign=CENTER"]);
+    }
+    match command.args(["-i", path]).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("FBInk failed: {status}"),
+        Err(error) => eprintln!("FBInk failed: {error}"),
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let daemon = args.first().map(String::as_str) == Some("--run");
@@ -1094,7 +1270,10 @@ fn main() {
         let config = config.as_ref().expect("live mode configuration");
         let start = parse_clock(&config.pause_start).unwrap();
         let end = parse_clock(&config.pause_end).unwrap();
-        let mut next_fetch = std::time::Instant::now();
+        let mut next_fetch = Instant::now();
+        let mut next_redraw = Instant::now();
+        let mut cache: Option<DashboardScene> = None;
+        let mut final_estimate_drawn = false;
         let mut was_paused = false;
         loop {
             let now = Local::now();
@@ -1103,22 +1282,15 @@ fn main() {
                 was_paused = true;
             } else {
                 if was_paused {
-                    next_fetch = std::time::Instant::now();
+                    next_fetch = Instant::now();
                     was_paused = false;
                 }
-                if std::time::Instant::now() >= next_fetch {
-                    match render(path, Some(config), false) {
+                if Instant::now() >= next_fetch {
+                    match render(path, Some(config), false, &mut cache, true) {
                         Ok(()) => {
-                            let mut command = std::process::Command::new("/mnt/us/libkh/bin/fbink");
-                            command.args(["-q", "-c"]);
-                            if Path::new("/mnt/us/extensions/PlaneWatch/kindle4").exists() {
-                                command.args(["-g", "w=-2,h=-2,halign=CENTER"]);
-                            }
-                            match command.args(["-i", path]).status() {
-                                Ok(status) if status.success() => {}
-                                Ok(status) => eprintln!("FBInk failed: {status}"),
-                                Err(error) => eprintln!("FBInk failed: {error}"),
-                            }
+                            display_dashboard(path);
+                            final_estimate_drawn = false;
+                            next_redraw = Instant::now() + Duration::from_secs(10);
                         }
                         Err(error) => {
                             eprintln!("Refresh failed: {error}");
@@ -1132,14 +1304,42 @@ fn main() {
                             }
                         }
                     }
-                    next_fetch =
-                        std::time::Instant::now() + Duration::from_secs(config.refresh_seconds);
+                    next_fetch = Instant::now() + Duration::from_secs(config.refresh_seconds);
+                }
+                if Instant::now() >= next_redraw {
+                    let (moving, still_moving) = cache
+                        .as_ref()
+                        .map(|scene| {
+                            let elapsed = scene.snapshot.observed_at.elapsed().as_secs_f64();
+                            let moving = scene
+                                .snapshot
+                                .planes
+                                .iter()
+                                .any(|p| estimated_position(p, 0.0).is_some());
+                            let active = scene.snapshot.planes.iter().any(|p| {
+                                estimated_position(p, 0.0).is_some()
+                                    && p.position_age.unwrap_or(MAX_ESTIMATE_SECONDS) + elapsed
+                                        < MAX_ESTIMATE_SECONDS
+                            });
+                            (moving, active)
+                        })
+                        .unwrap_or((false, false));
+                    if moving && (still_moving || !final_estimate_drawn) {
+                        match render(path, Some(config), false, &mut cache, false) {
+                            Ok(()) => display_dashboard(path),
+                            Err(error) => eprintln!("Local redraw failed: {error}"),
+                        }
+                        if !still_moving {
+                            final_estimate_drawn = true;
+                        }
+                    }
+                    next_redraw = Instant::now() + Duration::from_secs(10);
                 }
             }
-            std::thread::sleep(Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(10));
         }
     }
-    if let Err(e) = render(path, config.as_ref(), empty_preview) {
+    if let Err(e) = render(path, config.as_ref(), empty_preview, &mut None, true) {
         eprintln!("Could not render preview: {e}");
         std::process::exit(1);
     }
@@ -1149,6 +1349,88 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_aircraft() -> Aircraft {
+        Aircraft {
+            lat: 53.0,
+            lon: 8.0,
+            flight: "TEST1".into(),
+            has_callsign: true,
+            altitude_m: Some(9000),
+            speed_kmh: Some(900),
+            track: Some(90.0),
+            position_age: Some(5.0),
+            aircraft_type: "A320".into(),
+            distance_km: 0.0,
+            from: "A".into(),
+            to: "B".into(),
+        }
+    }
+
+    #[test]
+    fn prediction_uses_track_and_speed_and_stops_after_two_minutes() {
+        let mut plane = sample_aircraft();
+        let position = estimated_position(&plane, 55.0).unwrap();
+        assert!((distance_km((plane.lat, plane.lon), position) - 15.0).abs() < 0.01);
+        assert!(position.1 > plane.lon);
+        assert!((position.0 - plane.lat).abs() < 0.01);
+        assert_eq!(
+            estimated_position(&plane, 115.0),
+            estimated_position(&plane, 600.0)
+        );
+        plane.track = None;
+        assert!(estimated_position(&plane, 10.0).is_none());
+        plane.track = Some(90.0);
+        plane.position_age = None;
+        assert!(estimated_position(&plane, 10.0).is_none());
+        plane.position_age = Some(121.0);
+        assert!(estimated_position(&plane, 10.0).is_none());
+        plane.position_age = Some(0.0);
+        plane.speed_kmh = None;
+        assert!(estimated_position(&plane, 10.0).is_none());
+    }
+
+    #[test]
+    fn local_redraw_works_when_network_access_is_rate_limited() {
+        let dir = std::env::temp_dir().join(format!(
+            "planewatch-redraw-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cooldown = dir.join("cooldown");
+        persist_cooldown(&cooldown, unix_now().unwrap() + 3600).unwrap();
+        let mut config: Config =
+            serde_json::from_str(include_str!("../config.example.json")).unwrap();
+        config.cooldown_path = cooldown.clone();
+        let mut cache = Some(DashboardScene {
+            snapshot: AircraftSnapshot {
+                planes: vec![sample_aircraft()],
+                observed_at: Instant::now(),
+                fetched: Local::now(),
+            },
+            background: RgbImage::from_pixel(DW, DH, PAPER),
+            center: config.center(),
+            zoom: zoom_for_radius(config.center(), config.query_radius_km as f64),
+        });
+        let output = dir.join("redraw.png");
+        assert!(render(
+            output.to_str().unwrap(),
+            Some(&config),
+            false,
+            &mut cache,
+            false
+        )
+        .is_ok());
+        assert!(output.is_file());
+        assert!(ensure_not_rate_limited(&cooldown).is_err());
+        fs::remove_file(output).unwrap();
+        fs::remove_file(cooldown).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn keyless_refresh_respects_minimum_interval() {
@@ -1173,6 +1455,19 @@ mod tests {
         assert!(!is_jet_airliner("C172"));
         assert!(is_helicopter("A109"));
         assert!(!is_helicopter("HA4T"));
+    }
+
+    #[test]
+    fn identifies_helicopter_service_only_from_known_callsign_designators() {
+        assert_eq!(helicopter_service("PPH93", "H145"), Some("Polizei"));
+        assert_eq!(helicopter_service("phh7", "EC35"), Some("Polizei"));
+        assert_eq!(helicopter_service("CHX11", "H145"), Some("Rettung"));
+        assert_eq!(helicopter_service("DRF27", "EC35"), Some("Rettung"));
+        assert_eq!(helicopter_service("ADAC1", "H135"), Some("Rettung"));
+        assert_eq!(helicopter_service("GAF01", "H145"), Some("Militär"));
+        assert_eq!(helicopter_service("PPH93", "A320"), None);
+        assert_eq!(helicopter_service("PPHABC", "H145"), None);
+        assert_eq!(helicopter_service("UNKNOWN", "H145"), None);
     }
 
     #[test]
