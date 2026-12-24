@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "Bremen",
+  "latitude": 53.0793,
+  "longitude": 8.8017,
+  "query_radius_km": 15,
+  "api_key": "",
+  "refresh_seconds": 180,
+  "pause_start": "23:00",
+  "pause_end": "07:00"
+}
